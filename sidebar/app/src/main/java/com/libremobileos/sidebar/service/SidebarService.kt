@@ -12,10 +12,12 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.database.ContentObserver
 import android.os.Handler
 import android.os.IBinder
 import android.os.ServiceManager
 import android.os.UserHandle
+import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
@@ -59,16 +61,35 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private val userSwitchObserver = object : UserSwitchObserver() {
         override fun onUserSwitchComplete(newUserId: Int) {
             logger.d("onUserSwitchComplete($userId)")
-            if (!showSideline) return
-            if (newUserId != userId) {
-                removeView(force = true)
-            } else {
-                showView()
+            handler.post {
+                if (!serviceStarted) return@post
+                ownerActive = newUserId == userId
+                if (ownerActive) updateSidebarVisibility() else removeView(force = true)
             }
         }
     }
 
     private var isGameSpaceActive = false
+    private var isPentasActive = false
+    private var pendingShow = false
+    private var ownerActive = true
+    private val pentasObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            if (!serviceStarted) return
+            readPentasState()
+            updateSidebarVisibility()
+        }
+    }
+
+    private fun readPentasState() {
+        val boot = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+        isPentasActive = boot >= 0 &&
+            Settings.System.getInt(contentResolver, PENTAS_GAME_SESSION_BOOT, -1) == boot
+    }
+
+    private fun hideForGame(): Boolean =
+        (isGameSpaceActive || isPentasActive) &&
+            sharedPrefs.getBoolean(SIDEBAR_HIDE_ON_GAMESPACE, false)
 
     private val isPortrait: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
@@ -78,6 +99,7 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     companion object {
         private const val TAG = "SidebarService"
+        private const val PENTAS_GAME_SESSION_BOOT = "pentas_game_session_boot"
         private const val SIDELINE_WIDTH = 100
         //侧边条移动时的宽度
         private const val SIDELINE_MOVE_WIDTH = 200
@@ -121,6 +143,15 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
 
         logger.d("starting service for user $userId")
+        if (serviceStarted) {
+            when (intent?.action) {
+                ACTION_GAME_START -> isGameSpaceActive = true
+                ACTION_GAME_STOP -> isGameSpaceActive = false
+            }
+            readPentasState()
+            updateSidebarVisibility()
+            return START_STICKY
+        }
         viewModel = ServiceViewModel(application)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         iActivityManager = IActivityManager.Stub.asInterface(ServiceManager.getService(Context.ACTIVITY_SERVICE))
@@ -131,21 +162,12 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         iActivityManager.registerUserSwitchObserver(userSwitchObserver, TAG)
         
         serviceStarted = true
+        contentResolver.registerContentObserver(
+            Settings.System.getUriFor(PENTAS_GAME_SESSION_BOOT), false, pentasObserver
+        )
+        readPentasState()
         
-        intent?.action?.let { action ->
-            when (action) {
-                ACTION_GAME_START -> {
-                    logger.d("onStartCommand: GameSpace started")
-                    isGameSpaceActive = true
-                    updateSidebarVisibility()
-                }
-                ACTION_GAME_STOP -> {
-                    logger.d("onStartCommand: GameSpace stopped")
-                    isGameSpaceActive = false
-                    updateSidebarVisibility()
-                }
-            }
-        }
+        isGameSpaceActive = intent?.action == ACTION_GAME_START
 
         sidebarView = SidebarView(this@SidebarService, viewModel, object : SidebarView.Callback {
             override fun onRemove() {
@@ -157,8 +179,7 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 
                 logger.d("onRemove - masterEnabled: $masterEnabled, autoEnabled: $autoEnabled, shouldShowService: $shouldShowService, isShowingSideline: $isShowingSideline")
                 
-                val hideOnGameSpace = sharedPrefs.getBoolean(SIDEBAR_HIDE_ON_GAMESPACE, false)
-                if (shouldShowService && isShowingSideline && !(isGameSpaceActive && hideOnGameSpace)) {
+                if (shouldShowService && isShowingSideline && !hideForGame()) {
                     sideLineView.animate().cancel()
                     animateShowSideline()
                 }
@@ -200,6 +221,8 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     override fun onDestroy() {
         super.onDestroy()
         if (!serviceStarted) return
+        serviceStarted = false
+        contentResolver.unregisterContentObserver(pentasObserver)
         sharedPrefs.unregisterOnSharedPreferenceChangeListener(this)
         iActivityManager.unregisterUserSwitchObserver(userSwitchObserver)
         removeView(force = true)
@@ -341,8 +364,8 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun showView() {
-        if (isShowingSideline) return
-        if (isGameSpaceActive && sharedPrefs.getBoolean(SIDEBAR_HIDE_ON_GAMESPACE, false)) {
+        if (!serviceStarted || !ownerActive || pendingShow || isShowingSideline) return
+        if (hideForGame()) {
             logger.d("showView: GameSpace is active and hide toggle is on, skipping")
             return
         }
@@ -373,7 +396,11 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
         updateSidelinePosition()
 
+        pendingShow = true
         handler.post {
+            pendingShow = false
+            if (!serviceStarted || !ownerActive || hideForGame() || isShowingSideline ||
+                !sidebarEnabled()) return@post
             runCatching {
                 windowManager.addView(sideLineView, layoutParams)
                 viewModel.registerCallbacks()
@@ -442,28 +469,15 @@ class SidebarService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         isShowingSideline = false
     }
 
-    private fun updateSidebarVisibility() {
-        if (!sharedPrefs.getBoolean(SIDEBAR_HIDE_ON_GAMESPACE, false)) {
-            if (!isGameSpaceActive) {
-                val masterEnabled = sharedPrefs.getBoolean(SIDELINE, false)
-                val autoEnabled = sharedPrefs.getBoolean(SidebarMonitorService.KEY_AUTO_ENABLED_TEMP, false)
-                if (masterEnabled || autoEnabled) {
-                    showView()
-                }
-            }
-            return
-        }
+    private fun sidebarEnabled(): Boolean =
+        sharedPrefs.getBoolean(SIDELINE, false) ||
+            sharedPrefs.getBoolean(SidebarMonitorService.KEY_AUTO_ENABLED_TEMP, false)
 
-        if (isGameSpaceActive) {
-            logger.d("updateSidebarVisibility: GameSpace active, removing view")
+    private fun updateSidebarVisibility() {
+        if (!serviceStarted || !ownerActive || !sidebarEnabled() || hideForGame()) {
             removeView()
         } else {
-            logger.d("updateSidebarVisibility: GameSpace stopped, restoring view if needed")
-            val masterEnabled = sharedPrefs.getBoolean(SIDELINE, false)
-            val autoEnabled = sharedPrefs.getBoolean(SidebarMonitorService.KEY_AUTO_ENABLED_TEMP, false)
-            if (masterEnabled || autoEnabled) {
-                showView()
-            }
+            showView()
         }
     }
 
